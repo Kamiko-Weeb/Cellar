@@ -32,9 +32,9 @@ public enum BottleFactory {
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !name.contains("/"), !name.contains(":"), !name.hasPrefix(".") else { throw Failure.invalidName }
         let fm = FileManager.default
-        let destination = folder.appending(path: "\(folderName(for: name)).app")
+        let destination = folder.appending(path: "\(folderName(for: name, in: folder)).app")
         let taken = Bottle.discover(in: folder).contains { $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame }
-        guard !taken, !fm.fileExists(atPath: destination.path) else { throw Failure.alreadyExists(name) }
+        guard !taken else { throw Failure.alreadyExists(name) }
 
         await status("Getting Wine…")
         let engine = try await cached(engineURL, as: "Engines/\(engineName).tar.xz")
@@ -86,11 +86,19 @@ public enum BottleFactory {
     }
 
     /// Sikarugir's launcher never exits when its wrapper's path contains a space, so folder
-    /// names keep only letters, digits, `-` and `_`. The display name is stored separately.
-    static func folderName(for name: String) -> String {
+    /// names keep only letters, digits, `-` and `_`, numbered when taken ("日本" and "ゲーム" both
+    /// become Bottle). The display name is stored separately.
+    static func folderName(for name: String, in folder: URL) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
         let kept = String(String.UnicodeScalarView(name.unicodeScalars.filter { allowed.contains($0) && $0.isASCII }))
-        return kept.isEmpty ? "Bottle" : kept
+        let base = kept.isEmpty ? "Bottle" : kept
+        var candidate = base
+        var number = 2
+        while FileManager.default.fileExists(atPath: folder.appending(path: "\(candidate).app").path) {
+            candidate = "\(base)\(number)"
+            number += 1
+        }
+        return candidate
     }
 
     static var cacheFolder: URL {

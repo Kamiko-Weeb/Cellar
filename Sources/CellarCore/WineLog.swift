@@ -12,7 +12,7 @@ public enum WineLog {
     static let liveLimit = 4 << 20
     /// How much of the end of a log a copy or a read keeps.
     static let keptTail = 2 << 20
-    /// Copies kept per bottle, newest first.
+    /// Copies kept per bottle.
     static let keptCopies = 3
 
     public static func folder(for bottle: Bottle) -> URL {

@@ -319,9 +319,11 @@ struct BottleFactoryTests {
     }
 
     @Test func folderNamesAvoidSpacesButBottlesKeepTheirName() throws {
-        #expect(BottleFactory.folderName(for: "Epic Games!") == "EpicGames")
-        #expect(BottleFactory.folderName(for: "My-Apps_2") == "My-Apps_2")
-        #expect(BottleFactory.folderName(for: "日本") == "Bottle")
+        let folder = try BottleFixture(name: "Bottle").root
+        #expect(BottleFactory.folderName(for: "Epic Games!", in: folder) == "EpicGames")
+        #expect(BottleFactory.folderName(for: "My-Apps_2", in: folder) == "My-Apps_2")
+        // The fixture already holds Bottle.app, so a second all-non-ASCII name gets a number.
+        #expect(BottleFactory.folderName(for: "日本", in: folder) == "Bottle2")
 
         let fixture = try BottleFixture(name: "EpicGames")
         let plist: [String: Any] = ["CellarName": "Epic Games"]
