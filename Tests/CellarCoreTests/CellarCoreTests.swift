@@ -116,6 +116,9 @@ struct SteamLibraryTests {
         #expect(games.first?.artwork?.lastPathComponent == "library_600x900.jpg")
         #expect(games.last?.artwork == nil)
         #expect(games.first?.sizeOnDisk == 1_048_576)
+        // Install folders come from each manifest's installdir, in whichever library holds it.
+        #expect(games.first?.folder?.path.hasSuffix("drive_c/\(steam)/steamapps/common/Grand Theft Auto V Legacy") == true)
+        #expect(games.last?.folder?.standardizedFileURL == external.appending(path: "steamapps/common/Portal 2").standardizedFileURL)
     }
 
     @Test func skipsLibrariesOnDrivesThatAreUnplugged() throws {

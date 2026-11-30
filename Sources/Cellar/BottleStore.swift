@@ -12,6 +12,8 @@ final class BottleStore {
     private(set) var shortcuts: [Bottle.ID: [Shortcut]] = [:]
     private(set) var settings: [Bottle.ID: BottleSettings] = [:]
     var errorMessage: String?
+    /// One mod manager for the whole app, so its registry has a single writer.
+    @ObservationIgnored let mods = ModManager()
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var logTimer: Timer?

@@ -19,6 +19,8 @@ enum Snapshot {
                 write(SettingsSheet(bottle: bottle, settings: settings), store: store, size: CGSize(width: 520, height: 620), appearance: appearance, to: URL(fileURLWithPath: "\(base)-settings\(suffix).png"))
             }
             if let bottle = store.bottles.first {
+                let mods = ModsView(bottle: bottle).padding(32).frame(maxHeight: .infinity, alignment: .top)
+                write(mods, store: store, size: CGSize(width: 900, height: 900), appearance: appearance, to: URL(fileURLWithPath: "\(base)-mods\(suffix).png"))
                 write(LogSheet(bottle: bottle, loggingOn: store.settings[bottle.id]?.logWineOutput ?? false), store: store, size: CGSize(width: 780, height: 580), appearance: appearance, to: URL(fileURLWithPath: "\(base)-logs\(suffix).png"))
             }
             write(NewBottleSheet(), store: store, size: CGSize(width: 460, height: 200), appearance: appearance, to: URL(fileURLWithPath: "\(base)-new-bottle\(suffix).png"))

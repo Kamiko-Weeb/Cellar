@@ -6,6 +6,12 @@ struct BottleDetailView: View {
     let bottle: Bottle
     @ViewState private var showingSettings = false
     @ViewState private var showingLogs = false
+    @ViewState private var tab = Tab.library
+
+    enum Tab: String, CaseIterable {
+        case library = "Library"
+        case mods = "Mods"
+    }
 
     private var isRunning: Bool { store.running.contains(bottle.id) }
     private var settings: BottleSettings? { store.settings[bottle.id] }
@@ -20,8 +26,14 @@ struct BottleDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 40) {
                 header
-                if hasSteam { gamesSection }
-                if !shortcuts.isEmpty || !hasSteam { programsSection }
+                tabBar
+                switch tab {
+                case .library:
+                    if hasSteam { gamesSection }
+                    if !shortcuts.isEmpty || !hasSteam { programsSection }
+                case .mods:
+                    ModsView(bottle: bottle)
+                }
             }
             .padding(.horizontal, 40)
             .padding(.vertical, 36)
@@ -110,6 +122,26 @@ struct BottleDetailView: View {
                 .help("Quit everything running in this bottle")
             }
         }
+    }
+
+    private var tabBar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 22) {
+                ForEach(Tab.allCases, id: \.self) { item in
+                    Button(item.rawValue) { tab = item }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 14, weight: tab == item ? .semibold : .regular))
+                        .foregroundStyle(tab == item ? Theme.ink : Theme.inkMuted)
+                        .padding(.vertical, 10)
+                        .overlay(alignment: .bottom) {
+                            Rectangle().fill(tab == item ? Theme.ink : .clear).frame(height: 2)
+                        }
+                        .accessibilityAddTraits(tab == item ? .isSelected : [])
+                }
+            }
+            Rectangle().fill(Theme.hairline).frame(height: 1)
+        }
+        .padding(.top, -16)
     }
 
     private var gamesSection: some View {

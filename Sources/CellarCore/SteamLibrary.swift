@@ -6,6 +6,8 @@ public struct SteamGame: Identifiable, Hashable, Sendable {
     public let sizeOnDisk: Int64
     /// Poster art from Steam's local cache, when Steam has downloaded it.
     public let artwork: URL?
+    /// Where the game is installed: `steamapps/common/<installdir>` in its library.
+    public let folder: URL?
 
     public var id: Int { appID }
 }
@@ -39,7 +41,8 @@ public enum SteamLibrary {
                       flags & fullyInstalled != 0
                 else { continue }
                 let size = state["SizeOnDisk"]?.value.flatMap { Int64($0) } ?? 0
-                games[appID] = SteamGame(appID: appID, name: name, sizeOnDisk: size, artwork: artwork(for: appID, steamRoot: root))
+                let folder = state["installdir"]?.value.map { steamapps.appending(path: "common/\($0)") }
+                games[appID] = SteamGame(appID: appID, name: name, sizeOnDisk: size, artwork: artwork(for: appID, steamRoot: root), folder: folder)
             }
         }
         return games.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
