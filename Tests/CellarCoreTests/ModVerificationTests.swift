@@ -76,7 +76,13 @@ struct ModVerificationTests {
         let fixture = try gtaGame()
         await fixture.manager.crash(at: "after-place")
         _ = try await fixture.importAndInstall([try fixture.hook])
-        #expect(await fixture.relaunch(running: true).unfinishedBottles() == [fixture.base.bottle.url.path])
+        let path = fixture.base.bottle.url.path
+        // Why it waits is part of the answer: a running bottle, or a game drive that's unplugged.
+        #expect(await fixture.relaunch(running: true).unfinishedBottles()[path]?.contains("is running") == true)
+        let away = fixture.base.root.appending(path: "Unplugged")
+        try FileManager.default.moveItem(at: fixture.game.folder, to: away)
+        #expect(await fixture.relaunch().unfinishedBottles()[path]?.contains("isn't available") == true)
+        try FileManager.default.moveItem(at: away, to: fixture.game.folder)
         #expect(await fixture.relaunch().unfinishedBottles().isEmpty)
     }
 
@@ -163,6 +169,39 @@ struct ModVerificationTests {
         let reg = try String(contentsOf: fixture.userReg, encoding: .isoLatin1)
         #expect(reg.contains(#"[Software\\Wine\\AppDefaults\\Caf\xe9.exe\\DllOverrides]"#))
         #expect(try fixture.override("winhttp", exe: "Café.exe") == "native,builtin")
+    }
+
+    /// A registry that couldn't be read is never treated as an empty, trusted one: its packages survive
+    /// later launches, and installing something new afterwards.
+    @Test func setAsideRegistryKeepsItsPackages() async throws {
+        let fixture = try gtaGame()
+        let root = fixture.manager.root
+        let old = fixture.manager.packagesFolder.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        try text("not json").write(to: root.appending(path: "registry.json"))
+        _ = await fixture.relaunch().rows(for: fixture.game)
+        _ = await fixture.relaunch().rows(for: fixture.game)
+        let reopened = fixture.relaunch()
+        let prepared = await reopened.prepare([try fixture.hook], for: fixture.game)
+        _ = try await reopened.install(prepared.map(\.id), for: fixture.game)
+        _ = await fixture.relaunch().rows(for: fixture.game)
+        #expect(FileManager.default.fileExists(atPath: old.path))
+    }
+
+    /// A user.reg that can't be read for a moment isn't mistaken for an outside change: the saved
+    /// original survives, and recovery finishes once the file is readable again.
+    @Test func overrideReadFailureKeepsTheOriginal() async throws {
+        let fixture = try gtaGame()
+        try WineRegistry.setOverride("dinput8", for: "GTA5.exe", to: "builtin", prefix: fixture.base.bottle.prefix)
+        _ = try await fixture.importAndInstall([try fixture.hook])
+        let id = try #require(await fixture.manager.rows(for: fixture.game).first?.id)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fixture.userReg.path)
+        await #expect(throws: (any Error).self) { try await fixture.manager.setEnabled(id, false) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fixture.userReg.path)
+
+        #expect(await fixture.relaunch().rows(for: fixture.game).first?.record.state == .disabled)
+        #expect(try fixture.override() == "builtin")
+        #expect(fixture.text("dinput8.dll") == "ORIGINAL dinput8")
     }
 
     /// An override retyped outside Cellar into a value it can't read doesn't leave the mod stuck half-removed.

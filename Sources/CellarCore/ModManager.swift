@@ -195,12 +195,16 @@ public actor ModManager {
             .map { Bottle(url: URL(fileURLWithPath: $0.bottlePath)).name }
     }
 
-    /// Bottles with a mod change still waiting to be undone (their bottle was running or their drive
-    /// was missing). Cellar won't start them until that's finished. Also runs that recovery now.
-    public func unfinishedBottles() -> Set<String> {
+    /// Bottles with a mod change still waiting to be undone, each with why it's waiting (its bottle is
+    /// running, its game's drive is unplugged). Cellar won't start them until that's done. Also runs that recovery now.
+    public func unfinishedBottles() -> [String: String] {
         load()
         finishInterrupted()
-        return Set(mods.filter { $0.state == .deploying || $0.state == .removing }.map(\.bottlePath))
+        var waiting: [String: String] = [:]
+        for record in mods where record.state == .deploying || record.state == .removing {
+            waiting[record.bottlePath] = recoveryProblems[record.id]?.first ?? ModError.interrupted(record.name).localizedDescription
+        }
+        return waiting
     }
 
     // MARK: Listing
@@ -725,8 +729,9 @@ public actor ModManager {
             let current: String?
             do {
                 current = try WineRegistry.override(item.dll, for: item.exe, prefix: prefix)
-            } catch {
-                // Retyped outside Cellar into something it can't read back: leave it, don't get stuck.
+            } catch is ModError {
+                // Retyped outside Cellar into a value it can't put back exactly: leave it, don't get stuck.
+                // Any other error (user.reg unreadable for now) propagates, so the saved original is kept for a retry.
                 problems.append("Left Wine's \(item.dll) setting for \(item.exe) as it is: it was changed outside Cellar.")
                 overrides.remove(at: index)
                 try save()
@@ -872,21 +877,23 @@ public actor ModManager {
         guard !loaded else { return }
         loaded = true
         let file = root.appending(path: "registry.json")
-        var trusted = true
+        // Only a registry actually read from disk, with none set aside, can say which packages are orphans.
+        var trusted = false
         if let data = try? Data(contentsOf: file) {
             let legacy = (try? JSONDecoder().decode(LegacyCheck.self, from: data))?.mods?.contains { !($0.backups ?? []).isEmpty } == true
             if !legacy, let registry = try? JSONDecoder().decode(Registry.self, from: data) {
                 mods = registry.mods
                 games = registry.games
                 overrides = registry.overrides
+                trusted = true
             } else {
                 // Keep an unreadable or old-format registry rather than overwrite it with an empty one.
-                trusted = false
                 try? fm.moveItem(at: file, to: root.appending(path: "registry-unreadable-\(Int(Date().timeIntervalSince1970)).json"))
                 log.error("Mod registry was unreadable or from an old test build; set aside")
             }
         }
-        if trusted {
+        let setAside = ((try? fm.contentsOfDirectory(atPath: root.path)) ?? []).contains { $0.hasPrefix("registry-unreadable-") }
+        if trusted, !setAside {
             // Stored packages no record points to: a crash between storing one and saving its record, or mid-uninstall.
             for name in (try? fm.contentsOfDirectory(atPath: packagesFolder.path)) ?? [] {
                 guard let id = UUID(uuidString: name), !mods.contains(where: { $0.id == id }) else { continue }

@@ -17,8 +17,8 @@ final class BottleStore {
     /// Mod operations running per bottle (a count, so overlapping ones don't clear each other).
     /// Cellar won't start anything in a bottle until its count is back to zero.
     private var modWork: [Bottle.ID: Int] = [:]
-    /// Bottles with an interrupted mod change still waiting to be undone.
-    private var unfinished: Set<String> = []
+    /// Bottles with an interrupted mod change still waiting to be undone, and why.
+    private var unfinished: [String: String] = [:]
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var logTimer: Timer?
@@ -45,6 +45,10 @@ final class BottleStore {
                     self?.reload()
                     self?.startPolling()
                 }
+            },
+            // A game's drive coming back can let an interrupted mod change finish.
+            NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshUnfinishedLater() }
             },
         ]
     }
@@ -83,6 +87,8 @@ final class BottleStore {
     private func refreshRunning() {
         let commands = Wine.processCommands()
         let nowRunning = Set(bottles.filter { Wine.isRunning($0, among: commands) }.map(\.id))
+        // A bottle that stopped may have an interrupted mod change that can be undone now.
+        if running.subtracting(nowRunning).contains(where: { unfinished[$0.path] != nil }) { refreshUnfinishedLater() }
         if nowRunning != running { running = nowRunning }
     }
 
@@ -96,15 +102,13 @@ final class BottleStore {
         if settings[bottle.id] != bottleSettings { settings[bottle.id] = bottleSettings }
     }
 
-    /// Opened through macOS like a double-click, so the bottle runs under its own
-    /// privacy permissions (Documents, removable drives) rather than Cellar's.
     func setModWork(_ bottle: Bottle, active: Bool) {
         let count = (modWork[bottle.id] ?? 0) + (active ? 1 : -1)
         modWork[bottle.id] = count > 0 ? count : nil
     }
 
     /// Any mod work blocks every bottle: recovering an interrupted change can touch any bottle's files.
-    func isModWorking(_ bottle: Bottle) -> Bool { !modWork.isEmpty || unfinished.contains(bottle.url.path) }
+    func isModWorking(_ bottle: Bottle) -> Bool { !modWork.isEmpty || unfinished[bottle.url.path] != nil }
 
     func refreshUnfinished() async {
         guard let bottle = bottles.first else { return }
@@ -113,13 +117,25 @@ final class BottleStore {
         setModWork(bottle, active: false)
     }
 
-    /// False (with a message) while the bottle's mods are being changed.
+    private func refreshUnfinishedLater() {
+        Task { await refreshUnfinished() }
+    }
+
+    /// False (with a message saying why) while mods are being changed, or while an interrupted change
+    /// in this bottle still waits for its bottle to stop or its game's drive to come back.
     private func canStart(_ bottle: Bottle) -> Bool {
-        guard isModWorking(bottle) else { return true }
-        errorMessage = "\(bottle.name)'s mods are being changed. Start it once that's finished."
+        if !modWork.isEmpty {
+            errorMessage = "Mods are being changed. Start \(bottle.name) once that's finished."
+            return false
+        }
+        guard let reason = unfinished[bottle.url.path] else { return true }
+        errorMessage = "Cellar has to finish undoing an interrupted mod change before starting \(bottle.name). \(reason)"
+        refreshUnfinishedLater()
         return false
     }
 
+    /// Opened through macOS like a double-click, so the bottle runs under its own
+    /// privacy permissions (Documents, removable drives) rather than Cellar's.
     func launchMain(_ bottle: Bottle) {
         guard canStart(bottle) else { return }
         // A running bottle is only brought to the front, so its launcher doesn't start over.
