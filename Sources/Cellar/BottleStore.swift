@@ -14,6 +14,11 @@ final class BottleStore {
     var errorMessage: String?
     /// One mod manager for the whole app, so its registry has a single writer.
     @ObservationIgnored let mods = ModManager()
+    /// Mod operations running per bottle (a count, so overlapping ones don't clear each other).
+    /// Cellar won't start anything in a bottle until its count is back to zero.
+    private var modWork: [Bottle.ID: Int] = [:]
+    /// Bottles with an interrupted mod change still waiting to be undone.
+    private var unfinished: Set<String> = []
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var logTimer: Timer?
@@ -21,6 +26,8 @@ final class BottleStore {
     init(polling: Bool = true) {
         reload()
         guard polling else { return }
+        // Finish undoing any mod change a crash interrupted before anything can be launched.
+        Task { await refreshUnfinished() }
         startPolling()
         // Keeps Wine logs to a few MB during long sessions. Runs in the background too, but it's one
         // file-size check per bottle with logging on, and nothing at all otherwise.
@@ -91,7 +98,30 @@ final class BottleStore {
 
     /// Opened through macOS like a double-click, so the bottle runs under its own
     /// privacy permissions (Documents, removable drives) rather than Cellar's.
+    func setModWork(_ bottle: Bottle, active: Bool) {
+        let count = (modWork[bottle.id] ?? 0) + (active ? 1 : -1)
+        modWork[bottle.id] = count > 0 ? count : nil
+    }
+
+    /// Any mod work blocks every bottle: recovering an interrupted change can touch any bottle's files.
+    func isModWorking(_ bottle: Bottle) -> Bool { !modWork.isEmpty || unfinished.contains(bottle.url.path) }
+
+    func refreshUnfinished() async {
+        guard let bottle = bottles.first else { return }
+        setModWork(bottle, active: true)
+        unfinished = await mods.unfinishedBottles()
+        setModWork(bottle, active: false)
+    }
+
+    /// False (with a message) while the bottle's mods are being changed.
+    private func canStart(_ bottle: Bottle) -> Bool {
+        guard isModWorking(bottle) else { return true }
+        errorMessage = "\(bottle.name)'s mods are being changed. Start it once that's finished."
+        return false
+    }
+
     func launchMain(_ bottle: Bottle) {
+        guard canStart(bottle) else { return }
         // A running bottle is only brought to the front, so its launcher doesn't start over.
         if !running.contains(bottle.id) { preserveLog(of: bottle) }
         NSWorkspace.shared.openApplication(at: bottle.url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
@@ -101,16 +131,19 @@ final class BottleStore {
     }
 
     func play(_ game: SteamGame, in bottle: Bottle) {
+        guard canStart(bottle) else { return }
         preserveLog(of: bottle)
         perform { try Wine.play(appID: game.appID, in: bottle) }
     }
 
     func launch(_ shortcut: Shortcut, in bottle: Bottle) {
+        guard canStart(bottle) else { return }
         preserveLog(of: bottle)
         perform { try Wine.run(shortcut.url, in: bottle) }
     }
 
     func chooseAndRunProgram(in bottle: Bottle) {
+        guard canStart(bottle) else { return }
         let panel = NSOpenPanel()
         panel.message = "Choose a Windows program or installer to run in \(bottle.name)."
         panel.prompt = "Run"
@@ -142,12 +175,14 @@ final class BottleStore {
     }
 
     func openWineConfiguration(_ bottle: Bottle) {
+        guard canStart(bottle) else { return }
         preserveLog(of: bottle)
         perform { try Wine.openWineConfiguration(bottle) }
     }
 
     /// Sikarugir's own settings window, which ships inside every wrapper.
     func openAdvancedSettings(_ bottle: Bottle) {
+        guard canStart(bottle) else { return }
         NSWorkspace.shared.open(bottle.contents.appending(path: "Configure.app"))
     }
 

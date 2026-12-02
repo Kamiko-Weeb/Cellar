@@ -15,6 +15,10 @@ struct ModsView: View {
     @ViewState private var busy: String?
     @ViewState private var messages: [String] = []
     @ViewState private var review: [PreparedMod] = []
+    /// The game the packages under review were checked for; installing always targets it.
+    @ViewState private var reviewGame: ModGame?
+    /// Another bottle that manages this game folder's mods, if any.
+    @ViewState private var owner: String?
     @ViewState private var dropTargeted = false
 
     enum Filter: String, CaseIterable {
@@ -27,7 +31,7 @@ struct ModsView: View {
     }
     private var game: ModGame? { games.first { $0.id == gameID } ?? games.first }
     private var isRunning: Bool { store.running.contains(bottle.id) }
-    private var locked: Bool { isRunning || busy != nil }
+    private var locked: Bool { isRunning || busy != nil || owner != nil }
 
     private var visibleRows: [ModRow] {
         rows.filter { row in
@@ -52,6 +56,7 @@ struct ModsView: View {
             }
             if let game {
                 if isRunning { banner(["Stop \(bottle.name) to change its mods. Wine keeps the game's files open while it runs."]) }
+                if let owner { banner([ModError.managedElsewhere(owner).localizedDescription]) }
                 dropZone(for: game)
                 if !messages.isEmpty { banner(messages) }
                 installedList(for: game)
@@ -64,10 +69,14 @@ struct ModsView: View {
             }
         }
         .task(id: game?.id) { await reload() }
-        .task { customGames = await store.mods.customGames(in: bottle) }
+        .task {
+            store.setModWork(bottle, active: true)
+            customGames = await store.mods.customGames(in: bottle)
+            store.setModWork(bottle, active: false)
+        }
         .sheet(isPresented: Binding(get: { !review.isEmpty }, set: { if !$0 { cancelReview() } })) {
-            if let game {
-                ModReviewSheet(game: game, prepared: $review, chooseFolder: { chooseDestination(for: $0, in: game) }, install: { install($0, into: game) })
+            if let reviewGame {
+                ModReviewSheet(game: reviewGame, prepared: $review, chooseFolder: { chooseDestination(for: $0, in: reviewGame) }, install: { install($0, into: reviewGame) })
             }
         }
     }
@@ -90,6 +99,7 @@ struct ModsView: View {
         }
         .menuStyle(.button)
         .fixedSize()
+        .disabled(busy != nil || !review.isEmpty)
         .accessibilityLabel("Game")
     }
 
@@ -235,7 +245,16 @@ struct ModsView: View {
 
     private func reload() async {
         guard let game else { return }
-        rows = await store.mods.rows(for: game)
+        // Listing can finish undoing an interrupted change, which edits game files, so it counts as mod work.
+        store.setModWork(game.bottle, active: true)
+        let loaded = await store.mods.rows(for: game)
+        let managedBy = await store.mods.managingBottle(for: game)
+        store.setModWork(game.bottle, active: false)
+        await store.refreshUnfinished()
+        // Another game may have been picked while this one loaded.
+        guard game.id == self.game?.id else { return }
+        rows = loaded
+        owner = managedBy
     }
 
     private func browse() {
@@ -256,10 +275,11 @@ struct ModsView: View {
             let prepared = await store.mods.prepare(urls, for: game)
             busy = nil
             let needsReview = prepared.contains {
-                $0.error != nil || !$0.missing.isEmpty || !$0.replaces.isEmpty
+                $0.error != nil || !$0.missing.isEmpty || !$0.replaces.isEmpty || !$0.warnings.isEmpty
                     || $0.plan.map { $0.needsDestination || !$0.dllOverrides.isEmpty || !$0.notes.isEmpty } ?? true
             }
             if needsReview {
+                reviewGame = game
                 review = prepared
             } else {
                 install(prepared.map(\.id), into: game)
@@ -282,13 +302,19 @@ struct ModsView: View {
             return
         }
         let relative = url.path == root ? "" : String(url.path.dropFirst(root.count + 1))
-        Task { review = await store.mods.choose(destination: relative, for: id, among: review, game: game) }
+        Task {
+            let updated = await store.mods.choose(destination: relative, for: id, among: review, game: game)
+            // The review may have been installed or cancelled meanwhile.
+            if reviewGame == game, review.contains(where: { $0.id == id }) { review = updated }
+        }
     }
 
     private func install(_ ids: [UUID], into game: ModGame) {
         let all = review.map(\.id)
         review = []
+        reviewGame = nil
         busy = "Installing…"
+        store.setModWork(game.bottle, active: true)
         Task {
             do {
                 messages = try await store.mods.install(ids, for: game)
@@ -296,6 +322,7 @@ struct ModsView: View {
                 messages = [error.localizedDescription]
             }
             await store.mods.discard(all)
+            store.setModWork(game.bottle, active: false)
             busy = nil
             await reload()
         }
@@ -304,6 +331,7 @@ struct ModsView: View {
     private func cancelReview() {
         let ids = review.map(\.id)
         review = []
+        reviewGame = nil
         Task { await store.mods.discard(ids) }
     }
 
@@ -329,12 +357,14 @@ struct ModsView: View {
     private func run(_ label: String, _ action: @escaping () async throws -> [String]) {
         busy = label
         messages = []
+        store.setModWork(bottle, active: true)
         Task {
             do {
                 messages = try await action()
             } catch {
                 messages = [error.localizedDescription]
             }
+            store.setModWork(bottle, active: false)
             busy = nil
             await reload()
         }
@@ -399,6 +429,9 @@ private struct ModRowView: View {
                     }
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.accent)
+                }
+                ForEach(row.warnings, id: \.self) { warning in
+                    Text(warning).font(.system(size: 12)).foregroundStyle(Theme.inkMuted)
                 }
             }
             Spacer()
@@ -506,7 +539,7 @@ private struct ModReviewSheet: View {
                         Text(fileSummary(plan))
                     }
                     if !item.replaces.isEmpty {
-                        Label("Replaces \(item.replaces.joined(separator: ", ")). The originals are backed up and put back if you uninstall.", systemImage: "arrow.triangle.2.circlepath")
+                        Label("Replaces \(item.replaces.joined(separator: ", ")). Each original is renamed beside itself (…cellar-original-…) and put back when the mod is turned off or uninstalled.", systemImage: "arrow.triangle.2.circlepath")
                     }
                     ForEach(plan.dllOverrides, id: \.self) { dll in
                         Label("Tells Wine to load the game's own \(dll).dll for \(ModRules.executable(in: game.folder) ?? "the game") only. Undone when you uninstall.", systemImage: "gearshape")
@@ -518,6 +551,7 @@ private struct ModReviewSheet: View {
                         }
                         .foregroundStyle(Theme.accent)
                     }
+                    ForEach(item.warnings, id: \.self) { Label($0, systemImage: "questionmark.circle") }
                     ForEach(plan.notes, id: \.self) { Label($0, systemImage: "info.circle") }
                 }
             }

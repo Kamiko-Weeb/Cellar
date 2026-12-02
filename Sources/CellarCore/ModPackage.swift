@@ -37,6 +37,21 @@ public struct ModFile: Codable, Hashable, Sendable {
     public let source: String
     public let target: String
     public var sha256 = ""
+    /// The game had its own file at `target`, renamed aside while the mod is deployed.
+    public var hadOriginal = false
+    /// Folders Cellar created for this file (deepest first); only these are removed again, and only when empty.
+    public var madeFolders: [String] = []
+}
+
+extension ModFile {
+    /// Fields added later decode as their defaults, so a registry written by an older build still loads.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(source: try values.decode(String.self, forKey: .source), target: try values.decode(String.self, forKey: .target))
+        sha256 = try values.decodeIfPresent(String.self, forKey: .sha256) ?? ""
+        hadOriginal = try values.decodeIfPresent(Bool.self, forKey: .hadOriginal) ?? false
+        madeFolders = try values.decodeIfPresent([String].self, forKey: .madeFolders) ?? []
+    }
 }
 
 /// What installing one package would do, worked out from its files alone. Nothing is run.
@@ -72,6 +87,12 @@ public enum ModError: LocalizedError, Equatable {
     case circular([String])
     case packageMissing(String)
     case changedFiles([String])
+    case interrupted(String)
+    case managedElsewhere(String)
+    case sessionMismatch
+    case originalInTheWay(String)
+    case timedOut(String)
+    case notEnoughSpace(String)
 
     public var errorDescription: String? {
         switch self {
@@ -105,65 +126,198 @@ public enum ModError: LocalizedError, Equatable {
             "Cellar's stored copy of \(name) is missing or changed. Import it again."
         case .changedFiles(let lines):
             lines.joined(separator: "\n")
+        case .interrupted(let name):
+            "An earlier change to \(name) didn't finish. Cellar finishes undoing it once the game folder is available and its bottle is stopped."
+        case .managedElsewhere(let bottle):
+            "This game folder's mods are managed from the \(bottle) bottle. Manage them there, so each bottle's Wine settings stay its own."
+        case .sessionMismatch:
+            "These packages were checked for a different game. Drop them again."
+        case .originalInTheWay(let path):
+            "A game file Cellar set aside earlier is still at \(path). It's the game's own file, so don't delete it: rename it back to its original name (first moving whatever file has that name now), then try again."
+        case .timedOut(let name):
+            "Unpacking \(name) took too long, so Cellar stopped."
+        case .notEnoughSpace(let name):
+            "There isn't enough free disk space to unpack \(name)."
         }
     }
 }
 
-/// Turns dropped files, folders and archives into a staged folder of plain files, then works out
-/// where they belong. Imported packages are untrusted: nothing is run, links are refused, and
-/// archives are size-checked before macOS's own libarchive (`/usr/bin/tar`) unpacks them.
+/// Turns dropped files, folders and archives into a staged folder of plain files. Imported packages
+/// are untrusted and nothing in them is run. Archives are unpacked by macOS's own libarchive
+/// (`/usr/bin/tar`), which refuses absolute paths, `..` and writing through links; on top of that,
+/// Cellar checks the table of contents first (failing closed on anything it can't read), checks
+/// free space, stops an extraction that runs too long or writes more than it declared, and checks
+/// the result again: only plain files and folders, no links of any kind, sane names, within limits.
 public enum ModImport {
     static let archiveTypes: Set = ["zip", "7z", "rar"]
     static let programTypes: Set = ["exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs"]
-    static let maxEntries = 100_000
+
+    public struct Limits: Sendable {
+        public var maxBytes: Int64 = 16 << 30
+        public var maxEntries = 100_000
+        /// Free space to leave on the disk after unpacking.
+        public var reserve: Int64 = 512 << 20
+        public var timeout: TimeInterval = 600
+        public init() {}
+    }
 
     /// Copies or extracts `source` into `folder`.
-    public static func stage(_ source: URL, into folder: URL, maxBytes: Int64 = 16 << 30) throws {
+    public static func stage(_ source: URL, into folder: URL, limits: Limits = Limits()) throws {
         let fm = FileManager.default
         let name = source.lastPathComponent
         let ext = source.pathExtension.lowercased()
         let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard values.isSymbolicLink != true else { throw ModError.unsafe("\(name) is a symbolic link.") }
+        if programTypes.contains(ext) { throw ModError.program(name) }
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        if values.isDirectory == true {
-            try rejectLinks(in: source)
+        if values.isDirectory == true || !archiveTypes.contains(ext) {
+            let size = try inspect(source, name: name, limits: limits)
+            try checkSpace(for: size, in: folder, name: name, limits: limits)
             try fm.copyItem(at: source, to: folder.appending(path: name))
-        } else if archiveTypes.contains(ext) {
-            try checkSize(of: source, maxBytes: maxBytes)
-            // libarchive refuses absolute paths and "..", and won't write through links it extracted.
-            guard tar(["-xf", source.path, "-C", folder.path]).status == 0 else { throw ModError.unreadable(name) }
-        } else if programTypes.contains(ext) {
-            throw ModError.program(name)
         } else {
-            try fm.copyItem(at: source, to: folder.appending(path: name))
+            // libarchive picks the format from the contents, so check the file really is what its name says.
+            guard isArchive(source) else { throw ModError.unreadable(name) }
+            let size = try checkContents(of: source, limits: limits)
+            try checkSpace(for: size, in: folder, name: name, limits: limits)
+            try extract(source, into: folder, declared: size, limits: limits)
         }
-        try rejectLinks(in: folder)
+        // Drop access-control lists a package carried in, so nothing lands in the game with odd permissions.
+        _ = run("/bin/chmod", ["-R", "-N", folder.path])
+        _ = try inspect(folder, name: name, limits: limits)
         guard !files(in: folder).isEmpty else { throw ModError.empty(name) }
     }
 
-    /// Reads the archive's table of contents first, so a "zip bomb" is refused before it fills the disk.
-    static func checkSize(of archive: URL, maxBytes: Int64) throws {
-        let listing = tar(["-tvf", archive.path])
-        guard listing.status == 0 else { throw ModError.unreadable(archive.lastPathComponent) }
-        var total: Int64 = 0
-        var count = 0
-        // Lines look like `ls -l`: mode, links, owner, group, size, date…, name.
-        for line in listing.output.split(separator: "\n") {
-            let fields = line.split(separator: " ", maxSplits: 5, omittingEmptySubsequences: true)
-            guard fields.count > 4, let size = Int64(fields[4]) else { continue }
-            total += size
-            count += 1
-        }
-        guard total <= maxBytes, count <= maxEntries else { throw ModError.tooLarge(archive.lastPathComponent) }
+    /// ZIP, 7z or RAR, judged by the file's first bytes.
+    static func isArchive(_ file: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? handle.close() }
+        let head = [UInt8]((try? handle.read(upToCount: 7)) ?? Data())
+        let signatures: [[UInt8]] = [
+            [0x50, 0x4B, 0x03, 0x04], [0x50, 0x4B, 0x05, 0x06],  // ZIP, and an empty ZIP
+            [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C],               // 7z
+            [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07],               // RAR 4 and 5
+        ]
+        return signatures.contains { head.starts(with: $0) }
     }
 
-    static func rejectLinks(in folder: URL) throws {
-        let enumerator = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isSymbolicLinkKey])
-        while let url = enumerator?.nextObject() as? URL {
-            if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
-                throw ModError.unsafe("it contains a symbolic link (\(url.lastPathComponent)).")
+    /// Walks a folder (or one file) as it is on disk: only plain files and folders, no links, no hard
+    /// links, no names Windows or Cellar can't handle, no two names differing only in case. Returns its size.
+    @discardableResult
+    static func inspect(_ root: URL, name: String, limits: Limits) throws -> Int64 {
+        let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey, .fileSizeKey]
+        var items = [root]
+        if (try root.resourceValues(forKeys: [.isDirectoryKey])).isDirectory == true {
+            let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys)
+            while let url = enumerator?.nextObject() as? URL { items.append(url) }
+        }
+        var total: Int64 = 0
+        var seen = Set<String>()
+        let base = root.deletingLastPathComponent().standardizedFileURL.path + "/"
+        for (count, url) in items.enumerated() {
+            guard count <= limits.maxEntries else { throw ModError.tooLarge(name) }
+            let values = try url.resourceValues(forKeys: Set(keys))
+            let path = String(url.standardizedFileURL.path.dropFirst(base.count))
+            guard path.split(separator: "/").allSatisfy({ isValidName(String($0)) }) else {
+                throw ModError.unsafe("it contains a file name Cellar can't handle safely (\(url.lastPathComponent)).")
+            }
+            guard seen.insert(path.lowercased()).inserted else {
+                throw ModError.unsafe("two of its files have names that differ only in upper and lower case (\(url.lastPathComponent)).")
+            }
+            if values.isSymbolicLink == true { throw ModError.unsafe("it contains a symbolic link (\(url.lastPathComponent)).") }
+            if values.isDirectory == true { continue }
+            guard values.isRegularFile == true else { throw ModError.unsafe("it contains a special file (\(url.lastPathComponent)).") }
+            let links = (try FileManager.default.attributesOfItem(atPath: url.path)[.referenceCount] as? Int) ?? 1
+            guard links == 1 else { throw ModError.unsafe("it contains a hard link (\(url.lastPathComponent)).") }
+            total += Int64(values.fileSize ?? 0)
+            guard total <= limits.maxBytes else { throw ModError.tooLarge(name) }
+        }
+        return total
+    }
+
+    /// Reads the archive's table of contents before anything is unpacked, refusing it if any line
+    /// can't be understood. Returns the declared unpacked size.
+    static func checkContents(of archive: URL, limits: Limits) throws -> Int64 {
+        let name = archive.lastPathComponent
+        // Numeric owners, so a user or group name with a space can't shift the size column.
+        let detailed = tar(["--numeric-owner", "-tvf", archive.path], timeout: limits.timeout)
+        let plain = tar(["-tf", archive.path], timeout: limits.timeout)
+        if detailed.status == timedOut || plain.status == timedOut { throw ModError.timedOut(name) }
+        guard detailed.status == 0, plain.status == 0 else { throw ModError.unreadable(name) }
+        let lines = detailed.output.split(separator: "\n", omittingEmptySubsequences: false).dropLast()
+        let names = plain.output.split(separator: "\n", omittingEmptySubsequences: false).dropLast()
+        // One name per line in both listings; a mismatch means a name with a line break, or something stranger.
+        guard lines.count == names.count, lines.count <= limits.maxEntries else {
+            throw lines.count > limits.maxEntries ? ModError.tooLarge(name) : ModError.unreadable(name)
+        }
+        var total: Int64 = 0
+        var seen = Set<String>()
+        for (line, entry) in zip(lines, names) {
+            let fields = line.split(separator: " ", omittingEmptySubsequences: true)
+            guard fields.count >= 9, Int(fields[2]) != nil, Int(fields[3]) != nil, let size = Int64(fields[4]), size >= 0,
+                  let type = fields[0].first else { throw ModError.unreadable(name) }
+            guard type == "-" || type == "d" else {
+                throw ModError.unsafe("it contains a link or special file (\(entry)).")
+            }
+            var path = String(entry)
+            while path.hasPrefix("./") { path.removeFirst(2) }
+            while path.hasSuffix("/") { path.removeLast() }
+            if path.isEmpty || path == "." { continue }
+            guard !path.hasPrefix("/"), path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({ isValidName(String($0)) }) else {
+                throw ModError.unsafe("it contains a path Cellar can't handle safely (\(entry)).")
+            }
+            guard seen.insert(path.lowercased()).inserted else {
+                throw ModError.unsafe("two of its files have names that differ only in upper and lower case (\(entry)).")
+            }
+            total += size
+            guard total <= limits.maxBytes else { throw ModError.tooLarge(name) }
+        }
+        return total
+    }
+
+    static func checkSpace(for size: Int64, in folder: URL, name: String, limits: Limits) throws {
+        guard let free = freeSpace(at: folder), free - size >= limits.reserve else { throw ModError.notEnoughSpace(name) }
+    }
+
+    static func freeSpace(at url: URL) -> Int64? {
+        (try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity.map(Int64.init)
+    }
+
+    /// Unpacks with libarchive, stopping it if it runs past the time limit or uses noticeably more
+    /// disk than the archive declared (a table of contents that lies).
+    static func extract(_ archive: URL, into folder: URL, declared: Int64, limits: Limits) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        // No Mac metadata, ACLs or extended attributes from the archive: only file contents.
+        process.arguments = ["--no-mac-metadata", "--no-acls", "--no-xattrs", "-xf", archive.path, "-C", folder.path]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let before = freeSpace(at: folder)
+        let started = Date()
+        try process.run()
+        while process.isRunning {
+            usleep(100_000)
+            var failure: ModError?
+            if Date().timeIntervalSince(started) > limits.timeout {
+                failure = .timedOut(archive.lastPathComponent)
+            } else if let before, let now = freeSpace(at: folder), before - now > declared + declared / 10 + (256 << 20) {
+                failure = .tooLarge(archive.lastPathComponent)
+            }
+            if let failure {
+                process.terminate()
+                process.waitUntilExit()
+                throw failure
             }
         }
+        guard Date().timeIntervalSince(started) <= limits.timeout else { throw ModError.timedOut(archive.lastPathComponent) }
+        guard process.terminationStatus == 0 else { throw ModError.unreadable(archive.lastPathComponent) }
+    }
+
+    /// Names that are safe in a game folder under Wine: no control characters, no backslashes
+    /// (Windows path separators), not "." or "..".
+    static func isValidName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("\\")
+            && !name.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
     }
 
     /// Regular files under `folder`, as sorted relative paths.
@@ -183,18 +337,48 @@ public enum ModImport {
         return paths.sorted()
     }
 
-    static func tar(_ arguments: [String]) -> (status: Int32, output: String) {
+    static let timedOut: Int32 = -2
+
+    /// Runs tar, stopping it after `timeout` seconds (status `timedOut`). Output goes to a temporary file,
+    /// so a long listing can't fill a pipe and stall.
+    static func tar(_ arguments: [String], timeout: TimeInterval = .infinity) -> (status: Int32, output: String) {
+        let output = FileManager.default.temporaryDirectory.appending(path: "cellar-tar-\(UUID().uuidString)")
+        guard FileManager.default.createFile(atPath: output.path, contents: nil), let handle = try? FileHandle(forWritingTo: output) else { return (-1, "") }
+        defer {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: output)
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         process.arguments = arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
+        process.standardOutput = handle
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return (-1, "") }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        let started = Date()
+        while process.isRunning {
+            usleep(50_000)
+            if Date().timeIntervalSince(started) > timeout {
+                process.terminate()
+                process.waitUntilExit()
+                return (timedOut, "")
+            }
+        }
+        if Date().timeIntervalSince(started) > timeout { return (timedOut, "") }
+        let data = (try? Data(contentsOf: output)) ?? Data()
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    static func run(_ tool: String, _ arguments: [String]) -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return -1 }
+        process.waitUntilExit()
+        return process.terminationStatus
     }
 }
 
@@ -322,6 +506,9 @@ public enum ModRules {
         let manifest = manifestPath.flatMap { try? JSONSerialization.jsonObject(with: Data(contentsOf: root.appending(path: $0))) as? [String: Any] }
         let modName = manifest?["name"] as? String ?? name
         let version = manifest?["version_number"] as? String
+        // manifest.json has no author; Thunderstore's download name ("Team-Name-1.0.0") does.
+        let packageID = thunderstoreID(fileName: name, manifestName: modName)
+        let unknownAuthor = "Couldn't tell this package's author from its file name, so mods that depend on it won't find it. Import the file under the name Thunderstore gave it (Team-Name-1.0.0.zip)."
 
         if let proxy = files.first(where: { fileName($0) == "winhttp.dll" }),
            files.contains(where: { fileName($0) == "doorstop_config.ini" && parent($0) == parent(proxy) }) {
@@ -333,7 +520,7 @@ public enum ModRules {
             }
             let inside = files.filter { isInside($0, folder) && !isPackageMetadata(relative($0, to: folder)) }
             var plan = ModPlan(name: "BepInEx", version: version, kind: "Mod loader", files: inside.map { ModFile(source: $0, target: relative($0, to: folder)) })
-            plan.provides = [bepInEx.id, "ts:" + modName.lowercased()]
+            plan.provides = [bepInEx.id] + (packageID.map { [$0] } ?? [])
             // BepInEx's Proton/Wine guide: it loads through a winhttp proxy that Wine only uses as a native override.
             plan.dllOverrides = ["winhttp"]
             return plan
@@ -359,7 +546,11 @@ public enum ModRules {
         }
         guard !mapped.isEmpty else { return nil }
         var plan = ModPlan(name: modName, version: version, kind: "BepInEx plugin", files: mapped)
-        plan.provides = ["ts:" + modName.lowercased()]
+        if let packageID {
+            plan.provides = [packageID]
+        } else if manifest != nil {
+            plan.notes = [unknownAuthor]
+        }
         if let dependencies = manifest?["dependencies"] as? [String] {
             plan.requires = dependencies.compactMap(thunderstoreRequirement)
             if !plan.requires.contains(where: { $0.id == bepInEx.id }) { plan.requires.append(bepInEx) }
@@ -370,16 +561,26 @@ public enum ModRules {
         return plan
     }
 
-    /// "Team-Name-1.2.3" → needs Name, version 1.2.3 or later. BepInExPack variants all mean the loader.
+    /// "Team-Name-1.2.3" → needs Team's Name, version 1.2.3 or later. BepInExPack variants all mean the loader.
     static func thunderstoreRequirement(_ text: String) -> ModRequirement? {
         let parts = text.split(separator: "-").map(String.init)
         guard parts.count >= 3 else { return nil }
         let name = parts[1...].dropLast().joined(separator: "-")
         if name.lowercased().hasPrefix("bepinexpack") {
-            return ModRequirement(id: bepInEx.id, name: "BepInEx", minVersion: nil, url: bepInEx.url)
+            return ModRequirement(id: bepInEx.id, name: "BepInEx", minVersion: parts.last, url: bepInEx.url)
         }
-        return ModRequirement(id: "ts:" + name.lowercased(), name: name, minVersion: parts.last,
+        return ModRequirement(id: "ts:\(parts[0])-\(name)".lowercased(), name: "\(name) by \(parts[0])", minVersion: parts.last,
                               url: URL(string: "https://thunderstore.io/package/\(parts[0])/\(name)/"))
+    }
+
+    /// "ts:team-name" from a download named "Team-Name-1.2.3", when the name matches the manifest.
+    static func thunderstoreID(fileName: String, manifestName: String) -> String? {
+        let prefix = fileName.split(separator: "-").first.map(String.init) ?? ""
+        let rest = fileName.dropFirst(prefix.count + 1)
+        guard !prefix.isEmpty, rest.lowercased().hasPrefix(manifestName.lowercased() + "-") else { return nil }
+        let version = rest.dropFirst(manifestName.count + 1)
+        guard !version.isEmpty, version.allSatisfy({ $0.isNumber || $0 == "." }) else { return nil }
+        return "ts:\(prefix)-\(manifestName)".lowercased()
     }
 
     /// The CPU a Windows executable or DLL was built for, from its PE header: 0x8664 is x64, 0x14c is x86.

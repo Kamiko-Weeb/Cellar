@@ -85,6 +85,7 @@ struct BottleDetailView: View {
                     Label(isRunning ? "Show \(program)" : "Launch \(program)", systemImage: "play.fill")
                 }
                 .buttonStyle(PrimaryButtonStyle())
+                .disabled(store.isModWorking(bottle))
             }
             Button {
                 store.chooseAndRunProgram(in: bottle)
@@ -92,6 +93,7 @@ struct BottleDetailView: View {
                 Label("Run Program…", systemImage: "arrow.down.app")
             }
             .buttonStyle(QuietButtonStyle())
+            .disabled(store.isModWorking(bottle))
             .help("Run a Windows installer or .exe in this bottle")
             Button {
                 store.showDriveC(bottle)

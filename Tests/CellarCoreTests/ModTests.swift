@@ -72,7 +72,7 @@ struct ModImportTests {
         try FileManager.default.createSymbolicLink(at: source.appending(path: "link"), withDestinationURL: URL(fileURLWithPath: "/etc/hosts"))
         let linked = fixture.downloads.appending(path: "linked.zip")
         #expect(ModImport.tar(["--format", "zip", "-cf", linked.path, "-C", source.path, "."]).status == 0)
-        #expect(throws: ModError.unsafe("it contains a symbolic link (link).")) { try ModImport.stage(linked, into: staging.appending(path: "2")) }
+        #expect(throws: ModError.unsafe("it contains a link or special file (./link).")) { try ModImport.stage(linked, into: staging.appending(path: "2")) }
         #expect(throws: ModError.unsafe("it contains a symbolic link (link).")) { try ModImport.stage(source, into: staging.appending(path: "3")) }
         try FileManager.default.removeItem(at: source.appending(path: "link"))
 
@@ -80,7 +80,9 @@ struct ModImportTests {
         try Data(count: 4096).write(to: source.appending(path: "zeros.bin"))
         let bomb = fixture.downloads.appending(path: "bomb.zip")
         #expect(ModImport.tar(["--format", "zip", "-cf", bomb.path, "-C", source.path, "."]).status == 0)
-        #expect(throws: ModError.tooLarge("bomb.zip")) { try ModImport.stage(bomb, into: staging.appending(path: "4"), maxBytes: 1000) }
+        var small = ModImport.Limits()
+        small.maxBytes = 1000
+        #expect(throws: ModError.tooLarge("bomb.zip")) { try ModImport.stage(bomb, into: staging.appending(path: "4"), limits: small) }
 
         #expect(throws: ModError.program("setup.exe")) {
             let exe = fixture.downloads.appending(path: "setup.exe")
@@ -193,12 +195,10 @@ struct ModManagerTests {
         let zip = try fixture.package("Crashy", ["a.txt": text("mod")])
         var prepared = await fixture.manager.prepare([zip], for: fixture.game)
         prepared = await fixture.manager.choose(destination: "", for: prepared[0].id, among: prepared, game: fixture.game)
+        // Cellar stops dead after putting the mod's file in place, before recording it.
+        await fixture.manager.crash(at: "after-place")
         _ = try await fixture.manager.install([prepared[0].id], for: fixture.game)
-
-        // Pretend Cellar quit mid-deploy: the registry still says "deploying".
-        let registry = fixture.manager.root.appending(path: "registry.json")
-        let json = try String(contentsOf: registry, encoding: .utf8).replacingOccurrences(of: "\"enabled\"", with: "\"deploying\"")
-        try json.write(to: registry, atomically: true, encoding: .utf8)
+        #expect(fixture.text("a.txt") == "mod")
 
         let reopened = ModManager(root: fixture.manager.root, isRunning: { _ in false })
         #expect(await reopened.rows(for: fixture.game).map(\.record.state) == [.disabled])
@@ -318,7 +318,7 @@ struct BepInExModTests {
         let lib = try fixture.package("Team-Lib-1.0.0", ["manifest.json": manifest("Lib", "1.0.0"), "Lib.dll": text("lib")])
 
         let outcomes = try await fixture.importAndInstall([cool, lib, pack])
-        #expect(outcomes == ["Installed BepInEx.", "Installed Lib.", "Added Cool. It stays off until Lib 2.0.0 or later is installed."])
+        #expect(outcomes == ["Installed BepInEx.", "Installed Lib.", "Added Cool. It stays off until Lib by Team 2.0.0 or later is installed."])
         for path in ["winhttp.dll", "doorstop_config.ini", "BepInEx/core/BepInEx.dll", "BepInEx/plugins/Lib/Lib.dll"] {
             #expect(FileManager.default.fileExists(atPath: fixture.game.folder.appending(path: path).path), "\(path) missing")
         }
@@ -336,6 +336,9 @@ struct BepInExModTests {
         let a = try fixture.package("Team-A-1.0.0", ["manifest.json": manifest("A", "1.0.0", ["Team-B-1.0.0"]), "A.dll": text("a")])
         let b = try fixture.package("Team-B-1.0.0", ["manifest.json": manifest("B", "1.0.0", ["Team-A-1.0.0"]), "B.dll": text("b")])
         let loop = await fixture.manager.prepare([a, b], for: fixture.game)
-        await #expect(throws: ModError.circular(["A", "B"])) { try await fixture.manager.install(loop.map(\.id), for: fixture.game) }
+        let circular = ModError.circular(["A", "B"]).localizedDescription
+        #expect(loop.map(\.error) == [circular, circular])
+        #expect(try await fixture.manager.install(loop.map(\.id), for: fixture.game) == ["A: \(circular)", "B: \(circular)"])
+        #expect(await fixture.manager.rows(for: fixture.game).isEmpty)
     }
 }
