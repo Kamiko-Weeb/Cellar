@@ -188,6 +188,41 @@ struct ModVerificationTests {
         #expect(FileManager.default.fileExists(atPath: old.path))
     }
 
+    /// Mods installed by the first Mods build (no override bookkeeping, no newer fields) are taken over:
+    /// turning one off removes its files and the override it set.
+    @Test func firstBuildRegistriesAreTakenOver() async throws {
+        let fixture = try gtaGame()
+        _ = try await fixture.importAndInstall([try fixture.hook])
+        let registry = fixture.manager.root.appending(path: "registry.json")
+        var json = try JSONSerialization.jsonObject(with: Data(contentsOf: registry)) as! [String: Any]
+        json["overrides"] = nil
+        var mods = json["mods"] as! [[String: Any]]
+        mods[0]["files"] = (mods[0]["files"] as! [[String: Any]]).map { ["source": $0["source"]!, "target": $0["target"]!, "sha256": $0["sha256"]!] }
+        mods[0]["backups"] = [String]()
+        json["mods"] = mods
+        try JSONSerialization.data(withJSONObject: json).write(to: registry)
+
+        let reopened = fixture.relaunch()
+        let id = try #require(await reopened.rows(for: fixture.game).first?.id)
+        #expect(try await reopened.setEnabled(id, false).isEmpty)
+        #expect(try fixture.override() == nil)
+        #expect(fixture.text("ScriptHookV.dll") == nil)
+    }
+
+    /// Mods on an unplugged drive still have a game to show under, even when Steam can't list it.
+    @Test func gamesWithModsStayListed() async throws {
+        let fixture = try gtaGame()
+        _ = try await fixture.importAndInstall([try fixture.hook, try fixture.package("Menyoo", ["Menyoo.asi": text("m")])])
+        let away = fixture.base.root.appending(path: "Unplugged")
+        try FileManager.default.moveItem(at: fixture.game.folder, to: away)
+        let listed = await fixture.relaunch().customGames(in: fixture.base.bottle)
+        #expect(listed.map(\.folder.path) == [fixture.game.folder.path])
+        let rows = await fixture.relaunch().rows(for: listed[0])
+        #expect(rows.map(\.gameAvailable) == [false, false])
+        // Can't see the loader's files on an unplugged drive; that's not a reason to say "reinstall it".
+        #expect(rows.allSatisfy { $0.missing.isEmpty })
+    }
+
     /// A registry that exists but can't be read for a moment is never replaced by an empty one.
     @Test func unreadableRegistryIsNeverOverwritten() async throws {
         let fixture = try gtaGame()

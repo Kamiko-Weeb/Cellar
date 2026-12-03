@@ -170,11 +170,17 @@ public actor ModManager {
 
     // MARK: Games
 
+    /// Games added by folder, plus any game folder with mods recorded for this bottle, so mods on an
+    /// unplugged drive still show (as "not available") when Steam can't list the game.
     public func customGames(in bottle: Bottle) -> [ModGame] {
         load()
-        return games.filter { $0.bottlePath == bottle.url.path }.map {
+        let added = games.filter { $0.bottlePath == bottle.url.path }.map {
             ModGame(name: $0.name, folder: URL(fileURLWithPath: $0.folder), bottle: bottle)
         }
+        let recorded = Set(mods.filter { $0.bottlePath == bottle.url.path }.map(\.gameFolder))
+            .subtracting(added.map(\.folder.path)).sorted()
+            .map { ModGame(name: ($0 as NSString).lastPathComponent, folder: URL(fileURLWithPath: $0), bottle: bottle) }
+        return added + recorded
     }
 
     public func addGame(named name: String, folder: URL, bottle: Bottle) throws -> ModGame {
@@ -810,7 +816,9 @@ public actor ModManager {
                 continue
             }
             let enabled = mods.filter { $0.id != id && $0.gameFolder == gameFolder && $0.state == .enabled && $0.provides.contains(need.id) }
-            let installed = enabled.filter(filesPresent).map(\.version)
+            // On an unplugged drive nothing can be checked, and nothing is broken either.
+            let reachable = fm.fileExists(atPath: gameFolder)
+            let installed = enabled.filter { !reachable || filesPresent($0) }.map(\.version)
             let versions = installed + staged.filter { $0.provides.contains(need.id) }.map(\.version)
             guard !versions.isEmpty else {
                 // Installed but with files gone: say to reinstall it, not to install it again.
@@ -902,6 +910,21 @@ public actor ModManager {
                 log.error("Mod registry was unreadable or from an old test build; set aside")
             }
         }
+        // The first Mods build set DLL overrides without recording them. Adopt those that are still Cellar's
+        // value, so turning the mod off undoes them; that build kept no earlier value, so none comes back.
+        var adopted = false
+        for record in mods where record.state == .enabled {
+            guard let exe = record.exe else { continue }
+            let prefix = Bottle(url: URL(fileURLWithPath: record.bottlePath)).prefix
+            for dll in record.dllOverrides where !overrides.contains(where: {
+                $0.bottlePath == record.bottlePath && $0.exe.lowercased() == exe.lowercased() && $0.dll.lowercased() == dll.lowercased()
+            }) {
+                guard (try? WineRegistry.override(dll, for: exe, prefix: prefix)) == WineRegistry.nativeFirst else { continue }
+                overrides.append(WineOverride(bottlePath: record.bottlePath, exe: exe, dll: dll, original: nil, users: [record.id]))
+                adopted = true
+            }
+        }
+        if adopted { try? save() }
         let setAside = ((try? fm.contentsOfDirectory(atPath: root.path)) ?? []).contains { $0.hasPrefix("registry-unreadable-") }
         if trusted, !setAside {
             // Stored packages no record points to: a crash between storing one and saving its record, or mid-uninstall.

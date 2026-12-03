@@ -9,7 +9,8 @@ public struct ModGame: Hashable, Sendable, Identifiable {
     public init(name: String, folder: URL, bottle: Bottle) {
         self.name = name
         // One spelling per folder (`/tmp` and `/private/tmp`, or a bottle's drive_c link), since mods are filed by path.
-        self.folder = folder.resolvingSymlinksInPath()
+        // A missing folder (unplugged drive) keeps the spelling it was saved with: resolving it would change it.
+        self.folder = FileManager.default.fileExists(atPath: folder.path) ? folder.resolvingSymlinksInPath() : folder
         self.bottle = bottle
     }
 
