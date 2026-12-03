@@ -280,3 +280,59 @@ struct ModVerificationTests {
         #expect(snapshot(fixture.game.folder) == before)
     }
 }
+
+/// GTA V add-on vehicle packs (a pack folder holding dlc.rpf): recognised and explained, never installed half-way,
+/// since registering them means editing dlclist.xml inside GTA's encrypted update.rpf.
+struct VehiclePackTests {
+    let layout: [String: Data] = ["gemera/dlc.rpf": Data("RPF7 fake".utf8), "Koenigsegg Gemera [ADD-ON].txt": Data("readme".utf8)]
+
+    func checkExplained(_ prepared: PreparedMod, folder: String = "gemera") throws {
+        let plan = try #require(prepared.plan)
+        #expect(prepared.error == nil)
+        #expect(plan.kind == "Vehicle add-on (DLC pack)")
+        #expect(!plan.needsDestination)
+        #expect(!plan.canInstall)
+        #expect(plan.files.map(\.target) == ["mods/update/x64/dlcpacks/\(folder)/dlc.rpf"])
+        #expect(plan.unsupported?.contains("<Item>dlcpacks:/\(folder)/</Item>") == true)
+        #expect(plan.unsupported?.contains("update.rpf") == true)
+    }
+
+    /// Drag-and-drop and Browse Files both hand Cellar file URLs for the same prepare(): an archive or a folder.
+    @Test func archivesAndFoldersAreRecognisedTheSameWay() async throws {
+        let fixture = try gtaGame()
+        let zipped = try fixture.package("d22f37-Gemera", layout)
+        let folder = fixture.downloads.appending(path: "src-d22f37-Gemera")
+        let sevenZip = fixture.downloads.appending(path: "Gemera.7z")
+        #expect(ModImport.tar(["--format", "7zip", "-cf", sevenZip.path, "-C", folder.path, "."]).status == 0)
+        let wrapped = try fixture.package("Gemera wrapped", zip: false, ["Gemera HAMMER/gemera/dlc.rpf": Data("RPF7 fake".utf8)])
+
+        let prepared = await fixture.manager.prepare([zipped, sevenZip, folder, wrapped], for: fixture.game)
+        for item in prepared { try checkExplained(item) }
+        // Nothing is installed, and nothing in the game changes.
+        let before = snapshot(fixture.game.folder)
+        #expect(try await fixture.manager.install(prepared.map(\.id), for: fixture.game).isEmpty)
+        #expect(snapshot(fixture.game.folder) == before)
+        #expect(await fixture.manager.rows(for: fixture.game).isEmpty)
+    }
+
+    @Test func aLooseDlcRpfHasNoPackName() async throws {
+        let fixture = try gtaGame()
+        let loose = try fixture.package("loose", ["dlc.rpf": Data("RPF7 fake".utf8)])
+        let plan = try #require(await fixture.manager.prepare([loose], for: fixture.game).first?.plan)
+        #expect(plan.unsupported?.contains("isn't inside a folder named after the pack") == true)
+        #expect(!plan.needsDestination)
+    }
+
+    /// Script Hook V and .asi mods in the same drop still install; the pack is left alone.
+    @Test func loadersAndAsiModsStillInstallBesideAPack() async throws {
+        let fixture = try gtaGame()
+        let pack = try fixture.package("d22f37-Gemera", layout)
+        let asi = try fixture.package("SwapMainRide", ["SwapMainRide.asi": text("s")])
+        let prepared = await fixture.manager.prepare([try fixture.hook, asi, pack], for: fixture.game)
+        try checkExplained(prepared[2])
+        let outcomes = try await fixture.manager.install(prepared.filter { $0.plan?.canInstall == true }.map(\.id), for: fixture.game)
+        #expect(outcomes == ["Installed Script Hook V.", "Installed SwapMainRide."])
+        #expect(fixture.text("SwapMainRide.asi") == "s")
+        #expect(!FileManager.default.fileExists(atPath: fixture.game.folder.appending(path: "mods").path))
+    }
+}

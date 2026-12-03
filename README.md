@@ -42,6 +42,7 @@ Open a bottle, switch to **Mods**, pick the game, and drop packages (or use **Br
 | Game | What Cellar knows | Where it goes |
 | --- | --- | --- |
 | GTA V (`GTA5.exe` or `GTA5_Enhanced.exe` in the folder) | Script Hook V and its ASI loader (`dinput8.dll`), a standalone `dinput8.dll` ASI loader, ScriptHookVDotNet, `.asi` mods, ScriptHookVDotNet scripts | Next to `GTA5.exe`; scripts in `scripts/` |
+| GTA V add-on vehicles | Packs with a `dlc.rpf` in a folder named after the pack (also inside a wrapper folder). Shown with their destination (`mods/update/x64/dlcpacks/<pack>/`) and the `dlclist.xml` line they need, but not installed: that list is inside GTA's encrypted `update.rpf`, which Cellar can't edit, and the game only reads `mods` with OpenIV.asi | Install with OpenIV |
 | Unity games (`UnityPlayer.dll` in the folder) | BepInEx (5.x layout with `winhttp.dll` and `doorstop_config.ini`), Thunderstore-style plugins with a `manifest.json` | Loader next to the game's `.exe`; plugins in `BepInEx/plugins/<name>/` |
 | Anything else | Nothing game-specific | A folder inside the game you choose; files keep their structure |
 
@@ -69,7 +70,7 @@ Imported packages are kept in `~/Library/Application Support/Cellar/Mods` so tur
 - Journal entries are flushed with `fsync`, which survives Cellar or macOS crashing. It doesn't force the drive's own write cache, and renames in the game folder aren't flushed separately, so after a power cut or pulling the game's drive out mid-change, the last steps may not have reached the disk in order. Recovery is then best-effort: it still never deletes a file whose hash doesn't match what Cellar installed, so the worst case is a leftover file or a `.cellar-original-…` copy to rename back by hand, not a lost one.
 - Registries written by the first test build of the Mods feature (which kept replaced game files in `Mods/backups`) aren't converted. They're set aside as `registry-unreadable-….json`, and `Mods/backups` is left untouched.
 - Mods for GTA V work in story mode only; Script Hook V closes the game in GTA Online. Script Hook V also stops loading after a game update until a matching version is out.
-- Cellar's checks only use documented layouts and metadata. A plain `.asi` mod may need more than an ASI loader (often Script Hook V); Cellar marks those requirements as unknown rather than guessing. OpenIV packages (`.oiv`) and other tool-specific formats aren't supported.
+- Cellar's checks only use documented layouts and metadata. A plain `.asi` mod may need more than an ASI loader (often Script Hook V); Cellar marks those requirements as unknown rather than guessing. OpenIV packages (`.oiv`), add-on vehicle packs that need `dlclist.xml` edits, and other tool-specific formats aren't installed by Cellar.
 - Tested in a real game: Script Hook V (with its `dinput8` override) and an `.asi` mod work in GTA V Legacy under Wine 11 with DXMT. ScriptHookVDotNet and BepInEx haven't been tried in a real game; their setup follows their own documentation. The automated tests use temporary fake games.
 - Moving or renaming a bottle disconnects its mods in Cellar (the files stay installed). Move it back to manage them again.
 

@@ -276,7 +276,7 @@ struct ModsView: View {
             busy = nil
             let needsReview = prepared.contains {
                 $0.error != nil || !$0.missing.isEmpty || !$0.replaces.isEmpty || !$0.warnings.isEmpty
-                    || $0.plan.map { $0.needsDestination || !$0.dllOverrides.isEmpty || !$0.notes.isEmpty } ?? true
+                    || $0.plan.map { !$0.canInstall || !$0.dllOverrides.isEmpty || !$0.notes.isEmpty } ?? true
             }
             if needsReview {
                 reviewGame = game
@@ -488,7 +488,7 @@ private struct ModReviewSheet: View {
     let chooseFolder: (UUID) -> Void
     let install: ([UUID]) -> Void
 
-    private var ready: [PreparedMod] { prepared.filter { $0.error == nil && $0.plan?.needsDestination == false } }
+    private var ready: [PreparedMod] { prepared.filter { $0.error == nil && $0.plan?.canInstall == true } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -531,7 +531,10 @@ private struct ModReviewSheet: View {
                 if let error = item.error {
                     Label(error, systemImage: "xmark.octagon").foregroundStyle(Theme.accent)
                 } else if let plan = item.plan {
-                    if plan.needsDestination {
+                    if let reason = plan.unsupported {
+                        Text(fileSummary(plan))
+                        Label("Can't install yet. " + reason, systemImage: "xmark.octagon").foregroundStyle(Theme.accent)
+                    } else if plan.needsDestination {
                         Text("Cellar doesn't recognise this package's layout. Choose where in \(game.name) its files go; they keep their folder structure.")
                         Button("Choose Folder…") { chooseFolder(item.id) }
                             .buttonStyle(QuietButtonStyle())

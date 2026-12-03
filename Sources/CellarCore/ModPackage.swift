@@ -70,6 +70,10 @@ public struct ModPlan: Sendable {
     public var notes: [String] = []
     /// No rule recognised the package, so the user has to pick a folder inside the game.
     public var needsDestination = false
+    /// Recognised, but Cellar can't install it properly yet; says what's missing. Nothing is installed.
+    public var unsupported: String?
+
+    public var canInstall: Bool { !needsDestination && unsupported == nil }
 }
 
 public enum ModError: LocalizedError, Equatable {
@@ -425,6 +429,22 @@ public enum ModRules {
     }
 
     static func gtaPlan(_ files: [String], root: URL, name: String, exe: String) -> ModPlan? {
+        // Add-on vehicle packs: a folder named after the pack holding dlc.rpf, sometimes inside a wrapper folder.
+        let packs = files.filter { fileName($0) == "dlc.rpf" }
+        if !packs.isEmpty {
+            let folders = packs.map { fileName(parent($0), keepCase: true) }
+            var plan = ModPlan(name: name, kind: "Vehicle add-on (DLC pack)", files: zip(packs, folders).map {
+                ModFile(source: $0, target: "mods/update/x64/dlcpacks/\($1)/dlc.rpf")
+            })
+            plan.dependenciesKnown = false
+            if folders.contains("") {
+                plan.unsupported = "Its dlc.rpf isn't inside a folder named after the pack, so Cellar can't tell what the pack is called."
+            } else {
+                let items = folders.map { "<Item>dlcpacks:/\($0)/</Item>" }.joined(separator: ", ")
+                plan.unsupported = "It goes in mods/update/x64/dlcpacks/ and must also be added to GTA's dlclist.xml as \(items). That list is inside mods/update/update.rpf, an encrypted GTA archive Cellar can't edit, and the game only reads the mods folder with OpenIV.asi installed. Copying the files alone wouldn't add the vehicle, so Cellar doesn't install it. Install this pack with OpenIV for now."
+            }
+            return plan
+        }
         let online = "Single-player only. Script Hook V closes the game if you join GTA Online."
         if let hook = files.first(where: { fileName($0) == "scripthookv.dll" }) {
             var plan = ModPlan(name: "Script Hook V", kind: "Mod loader", files: topLevel(files, in: parent(hook)))

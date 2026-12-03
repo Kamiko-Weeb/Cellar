@@ -299,7 +299,7 @@ public actor ModManager {
         let owned = ownership(in: game.folder.path)
         let available = fm.fileExists(atPath: game.folder.path)
         let usable = prepared.compactMap { item in item.plan.map { (id: item.id, plan: $0) } }
-            .filter { item in prepared.first { $0.id == item.id }?.error == nil && !item.plan.needsDestination }
+            .filter { item in prepared.first { $0.id == item.id }?.error == nil && item.plan.canInstall }
         let (ordered, loop) = Self.order(usable)
         var result = prepared
         for item in loop {
@@ -345,7 +345,7 @@ public actor ModManager {
         guard ids.allSatisfy({ staged[$0]?.game == game }) else { throw ModError.sessionMismatch }
         if let owner = managingBottle(for: game) { throw ModError.managedElsewhere(owner) }
         try checkChangeable(bottle: game.bottle, gameFolder: game.folder.path)
-        let pending = ids.compactMap { id in staged[id]?.plan.map { (id: id, plan: $0) } }.filter { !$0.plan.needsDestination }
+        let pending = ids.compactMap { id in staged[id]?.plan.map { (id: id, plan: $0) } }.filter { $0.plan.canInstall }
         let (ordered, loop) = Self.order(pending)
         var outcomes = loop.map { "\($0.plan.name): " + ModError.circular(loop.map(\.plan.name)).localizedDescription }
         discard(loop.map(\.id))
