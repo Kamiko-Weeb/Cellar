@@ -315,6 +315,19 @@ struct VehiclePackTests {
         #expect(await fixture.manager.rows(for: fixture.game).isEmpty)
     }
 
+    /// A pack shipped for both editions (Legacy/ and Enhanced/ copies) shows only the copy for this game.
+    @Test func picksTheCopyForThisEdition() async throws {
+        let both: [String: Data] = ["Legacy/kja24/dlc.rpf": Data("legacy".utf8), "Enhanced/kja24/dlc.rpf": Data("enhanced".utf8)]
+        for (exe, edition) in [("GTA5.exe", "Legacy"), ("GTA5_Enhanced.exe", "Enhanced")] {
+            let fixture = try ModFixture(exe: exe)
+            let pack = try fixture.package("60cfb9-Jesko", both)
+            let plan = try #require(await fixture.manager.prepare([pack], for: fixture.game).first?.plan)
+            #expect(plan.files.map(\.source) == ["\(edition)/kja24/dlc.rpf"])
+            #expect(plan.files.map(\.target) == ["mods/update/x64/dlcpacks/kja24/dlc.rpf"])
+            #expect(plan.unsupported?.components(separatedBy: "<Item>dlcpacks:/kja24/</Item>").count == 2)
+        }
+    }
+
     @Test func aLooseDlcRpfHasNoPackName() async throws {
         let fixture = try gtaGame()
         let loose = try fixture.package("loose", ["dlc.rpf": Data("RPF7 fake".utf8)])

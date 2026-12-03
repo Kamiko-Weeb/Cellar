@@ -430,8 +430,12 @@ public enum ModRules {
 
     static func gtaPlan(_ files: [String], root: URL, name: String, exe: String) -> ModPlan? {
         // Add-on vehicle packs: a folder named after the pack holding dlc.rpf, sometimes inside a wrapper folder.
-        let packs = files.filter { fileName($0) == "dlc.rpf" }
+        var packs = files.filter { fileName($0) == "dlc.rpf" }
         if !packs.isEmpty {
+            // Packs made for both editions ship Legacy/ and Enhanced/ copies: keep the one for this game.
+            let edition = exe.lowercased() == "gta5_enhanced.exe" ? "enhanced" : "legacy"
+            let forThisGame = packs.filter { $0.lowercased().split(separator: "/").contains { $0.contains(edition) } }
+            if !forThisGame.isEmpty { packs = forThisGame }
             let folders = packs.map { fileName(parent($0), keepCase: true) }
             var plan = ModPlan(name: name, kind: "Vehicle add-on (DLC pack)", files: zip(packs, folders).map {
                 ModFile(source: $0, target: "mods/update/x64/dlcpacks/\($1)/dlc.rpf")
@@ -440,7 +444,8 @@ public enum ModRules {
             if folders.contains("") {
                 plan.unsupported = "Its dlc.rpf isn't inside a folder named after the pack, so Cellar can't tell what the pack is called."
             } else {
-                let items = folders.map { "<Item>dlcpacks:/\($0)/</Item>" }.joined(separator: ", ")
+                var seen = Set<String>()
+                let items = folders.filter { seen.insert($0).inserted }.map { "<Item>dlcpacks:/\($0)/</Item>" }.joined(separator: ", ")
                 plan.unsupported = "It goes in mods/update/x64/dlcpacks/ and must also be added to GTA's dlclist.xml as \(items). That list is inside mods/update/update.rpf, an encrypted GTA archive Cellar can't edit, and the game only reads the mods folder with OpenIV.asi installed. Copying the files alone wouldn't add the vehicle, so Cellar doesn't install it. Install this pack with OpenIV for now."
             }
             return plan
