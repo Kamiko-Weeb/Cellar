@@ -70,7 +70,7 @@ Imported packages are kept in `~/Library/Application Support/Cellar/Mods` so tur
 - Registries written by the first test build of the Mods feature (which kept replaced game files in `Mods/backups`) aren't converted. They're set aside as `registry-unreadable-….json`, and `Mods/backups` is left untouched.
 - Mods for GTA V work in story mode only; Script Hook V closes the game in GTA Online. Script Hook V also stops loading after a game update until a matching version is out.
 - Cellar's checks only use documented layouts and metadata. A plain `.asi` mod may need more than an ASI loader (often Script Hook V); Cellar marks those requirements as unknown rather than guessing. OpenIV packages (`.oiv`) and other tool-specific formats aren't supported.
-- The tests run against temporary fake games. Script Hook V, ScriptHookVDotNet and BepInEx haven't been tested in a real game under Wine by Cellar's author; the DLL overrides follow their own Wine documentation.
+- Tested in a real game: Script Hook V (with its `dinput8` override) and an `.asi` mod work in GTA V Legacy under Wine 11 with DXMT. ScriptHookVDotNet and BepInEx haven't been tried in a real game; their setup follows their own documentation. The automated tests use temporary fake games.
 - Moving or renaming a bottle disconnects its mods in Cellar (the files stay installed). Move it back to manage them again.
 
 ## Build from source
