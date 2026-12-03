@@ -875,11 +875,21 @@ public actor ModManager {
 
     private func load() {
         guard !loaded else { return }
-        loaded = true
         let file = root.appending(path: "registry.json")
+        var data: Data?
+        if fm.fileExists(atPath: file.path) {
+            // There but unreadable right now (permissions, a disk error): try again next time, and
+            // stay unloaded so save() can't write an empty list over it.
+            guard let read = try? Data(contentsOf: file) else {
+                log.error("Mod registry exists but couldn't be read; not loading it yet")
+                return
+            }
+            data = read
+        }
+        loaded = true
         // Only a registry actually read from disk, with none set aside, can say which packages are orphans.
         var trusted = false
-        if let data = try? Data(contentsOf: file) {
+        if let data {
             let legacy = (try? JSONDecoder().decode(LegacyCheck.self, from: data))?.mods?.contains { !($0.backups ?? []).isEmpty } == true
             if !legacy, let registry = try? JSONDecoder().decode(Registry.self, from: data) {
                 mods = registry.mods
@@ -910,6 +920,7 @@ public actor ModManager {
 
     /// The registry is replaced in one atomic write, so it's either the old or the new version, never half.
     private func save() throws {
+        guard loaded else { throw ModError.changedFiles(["Cellar couldn't read its list of installed mods (\(root.appending(path: "registry.json").path)), so it won't change anything until it can."]) }
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

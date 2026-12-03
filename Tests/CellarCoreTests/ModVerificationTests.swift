@@ -188,6 +188,21 @@ struct ModVerificationTests {
         #expect(FileManager.default.fileExists(atPath: old.path))
     }
 
+    /// A registry that exists but can't be read for a moment is never replaced by an empty one.
+    @Test func unreadableRegistryIsNeverOverwritten() async throws {
+        let fixture = try gtaGame()
+        _ = try await fixture.importAndInstall([try fixture.hook])
+        let registry = fixture.manager.root.appending(path: "registry.json")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: registry.path)
+        let blocked = fixture.relaunch()
+        #expect(await blocked.rows(for: fixture.game).isEmpty)
+        let prepared = await blocked.prepare([try fixture.package("Menyoo", ["Menyoo.asi": text("m")])], for: fixture.game)
+        #expect(try await blocked.install(prepared.map(\.id), for: fixture.game).first?.contains("couldn't read its list") == true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: registry.path)
+        #expect(await fixture.relaunch().rows(for: fixture.game).map(\.record.name) == ["Script Hook V"])
+        #expect(fixture.text("Menyoo.asi") == nil)
+    }
+
     /// A user.reg that can't be read for a moment isn't mistaken for an outside change: the saved
     /// original survives, and recovery finishes once the file is readable again.
     @Test func overrideReadFailureKeepsTheOriginal() async throws {
